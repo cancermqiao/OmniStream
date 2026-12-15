@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project follows Semantic Versioning.
 
+## [0.2.40] - 2026-12-15
+
+### Fixed
+- Build the macOS ARM64 desktop package with Apple's cross-compilation toolchain on Intel runners so hosted ARM64 runner capacity does not block releases.
+
 ## [0.2.39] - 2026-12-15
 
 ### Security
