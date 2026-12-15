@@ -26,6 +26,9 @@ jobs:
       - name: Format Check
         run: cargo fmt --all -- --check
 
+      - name: Install media test dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Test
         run: cargo test --locked --workspace --all-targets
 

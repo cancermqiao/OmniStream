@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project follows Semantic Versioning.
 
+## [0.2.38] - 2026-12-15
+
+### Fixed
+- Rotate Huya CDN lines at the same quality after unexpected recorder exits and back off repeated short segments.
+- Capture and redact recorder output even on successful early exits, and exclude empty files from valid recordings.
+- Merge adjacent short recordings with compatible codecs into upload parts up to two hours; preserve originals on upload failure and clean them only after successful submission.
+- Retry the current file after Bilibili upload rate limits with bounded 60/180-second cooldowns, preserving uploaded parts and spacing pre-upload requests.
+
 ## [0.2.37] - 2026-11-28
 
 ### Fixed

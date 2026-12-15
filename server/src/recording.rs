@@ -1,3 +1,5 @@
+mod merge;
+mod reconnect;
 mod runtime;
 mod segment;
 mod task_state;
@@ -99,6 +101,13 @@ pub async fn run_upload(
         return;
     }
 
+    let original_filenames = filenames;
+    let prepared = merge::prepare(&task_id, &original_filenames).await;
+    let filenames = prepared
+        .as_ref()
+        .map(|prepared| prepared.filenames.clone())
+        .unwrap_or_else(|| original_filenames.clone());
+
     tracing::info!(
         "Task {} start uploading files: {:?} with {} configs",
         task_id,
@@ -160,7 +169,12 @@ pub async fn run_upload(
 
     let final_status = if all_success {
         if options.auto_cleanup_after_upload {
-            cleanup_uploaded_files(&task_id, &filenames).await;
+            let mut cleanup_files = original_filenames;
+            cleanup_files.extend(filenames.iter().cloned());
+            cleanup_uploaded_files(&task_id, &cleanup_files).await;
+            if let Some(prepared) = &prepared {
+                prepared.cleanup().await;
+            }
         }
         TaskStatus::Completed
     } else {
@@ -344,6 +358,7 @@ pub async fn spawn_recorder(
         let mut live_title = state_for_task.checker.fetch_live_title(&url).await;
         let mut consecutive_empty_segments = 0u8;
         let mut terminal_error: Option<String> = None;
+        let mut reconnect = reconnect::ReconnectPolicy::new(&url, &runtime.quality).await;
 
         loop {
             match recording_storage_below_min_free_percent().await {
@@ -369,7 +384,10 @@ pub async fn spawn_recorder(
                 }
             }
 
-            let result = record_segment(&task_id, &url, &state_for_task, &runtime).await;
+            let result =
+                record_segment(&task_id, &url, &state_for_task, &runtime, reconnect.quality())
+                    .await;
+            let retry_delay = reconnect.after_exit(result.elapsed, result.limit_reached);
 
             if !result.filename.is_empty() {
                 update_recorded_files(
@@ -403,7 +421,9 @@ pub async fn spawn_recorder(
 
             if let Some(message) = result.terminal_error {
                 terminal_error = Some(message);
-                break;
+                if crate::platform::detect_platform(&url) != crate::platform::LivePlatform::Huya {
+                    break;
+                }
             }
 
             if result.limit_reached {
@@ -415,6 +435,7 @@ pub async fn spawn_recorder(
                 &task_id,
                 &url,
                 consecutive_empty_segments,
+                retry_delay,
             )
             .await
             {

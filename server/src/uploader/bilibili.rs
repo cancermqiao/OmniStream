@@ -10,7 +10,7 @@ use chrono::Local;
 use futures::TryStreamExt;
 use shared::UploadConfig;
 use std::{future::Future, path::Path, time::Duration};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 
 pub struct BilibiliUploader;
 
@@ -18,6 +18,9 @@ impl BilibiliUploader {
     const MAX_TITLE_CHARS: usize = 80;
     const MAX_LINE_PROBE_ATTEMPTS: usize = 3;
     const LINE_PROBE_RETRY_DELAYS_SECS: [u64; 2] = [5, 15];
+    const MAX_PRE_UPLOAD_ATTEMPTS: usize = 3;
+    const PRE_UPLOAD_RETRY_DELAYS_SECS: [u64; 2] = [60, 180];
+    const MIN_PRE_UPLOAD_INTERVAL_SECS: u64 = 10;
 
     pub fn new() -> Self {
         Self
@@ -59,6 +62,36 @@ impl BilibiliUploader {
                 }
             }
         }
+    }
+
+    async fn retry_pre_upload<F, Fut, T>(filename: &str, mut pre_upload: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        for attempt in 1..=Self::MAX_PRE_UPLOAD_ATTEMPTS {
+            match pre_upload().await {
+                Ok(parcel) => return Ok(parcel),
+                Err(error) => {
+                    let message = error.to_string().to_ascii_lowercase();
+                    let rate_limited =
+                        message.contains("上传视频过快") || message.contains("too many requests");
+                    if !rate_limited || attempt == Self::MAX_PRE_UPLOAD_ATTEMPTS {
+                        return Err(error);
+                    }
+                    let delay = Self::PRE_UPLOAD_RETRY_DELAYS_SECS[attempt - 1];
+                    tracing::warn!(
+                        "Upload rate limited; retrying current file after {}s: file={}, attempt={}/{}; already uploaded parts retained",
+                        delay,
+                        filename,
+                        attempt,
+                        Self::MAX_PRE_UPLOAD_ATTEMPTS
+                    );
+                    sleep(Duration::from_secs(delay)).await;
+                }
+            }
+        }
+        unreachable!("pre-upload retry loop always returns")
     }
 
     fn render_title(template: &str, live_title: Option<&str>, task_name: &str) -> String {
@@ -161,6 +194,7 @@ impl Uploader for BilibiliUploader {
 
         let client = StatelessClient::default();
         let mut videos = Vec::new();
+        let mut next_pre_upload_at = Instant::now();
 
         // 2. 上传每个文件
         for filename in filenames {
@@ -171,8 +205,6 @@ impl Uploader for BilibiliUploader {
 
             tracing::info!("Starting upload for: {}", filename);
 
-            let video_file = VideoFile::new(path)?;
-
             // 探测线路
             let line = Self::retry_line_probe(&filename, || async {
                 Probe::probe(&client.client)
@@ -182,10 +214,20 @@ impl Uploader for BilibiliUploader {
             .await?;
 
             // 预上传
-            let parcel = line
-                .pre_upload(&bili, video_file)
-                .await
-                .map_err(|e| anyhow!("Failed to pre_upload: {}", e))?;
+            sleep_until(next_pre_upload_at).await;
+            let parcel = Self::retry_pre_upload(&filename, || {
+                let video_file = VideoFile::new(path);
+                let line = &line;
+                let bili = &bili;
+                async move {
+                    line.pre_upload(bili, video_file?)
+                        .await
+                        .map_err(|e| anyhow!("Failed to pre_upload: {}", e))
+                }
+            })
+            .await?;
+            next_pre_upload_at =
+                Instant::now() + Duration::from_secs(Self::MIN_PRE_UPLOAD_INTERVAL_SECS);
 
             // 上传
             // Chunk retries are handled by biliup internally.
@@ -237,6 +279,80 @@ impl Uploader for BilibiliUploader {
 #[cfg(test)]
 mod tests {
     use super::BilibiliUploader;
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_upload_recovers_from_platform_rate_limit_after_cooldown() {
+        let mut attempts = 0;
+        let started = tokio::time::Instant::now();
+        let parcel = BilibiliUploader::retry_pre_upload("current.mp4", || {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(anyhow::anyhow!(
+                    "Failed to pre_upload from {{\"OK\":0,\"code\":406,\"message\":\"您上传视频过快，请您稍作休息后再继续\"}}"
+                ))
+            } else {
+                Ok("current-file-parcel")
+            })
+        })
+        .await
+        .expect("rate limit should retry the current pre-upload");
+
+        assert_eq!(parcel, "current-file-parcel");
+        assert_eq!(attempts, 3);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(240));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_upload_stops_after_bounded_rate_limit_retries() {
+        let mut attempts = 0;
+        let started = tokio::time::Instant::now();
+        let error = BilibiliUploader::retry_pre_upload("current.mp4", || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(anyhow::anyhow!(
+                "您上传视频过快，请您稍作休息后再继续"
+            )))
+        })
+        .await
+        .expect_err("persistent rate limit must preserve the error and stop");
+
+        assert_eq!(attempts, 3);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(240));
+        assert!(error.to_string().contains("上传视频过快"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_upload_does_not_retry_other_platform_rejections() {
+        for message in ["HTTP 406 Not Acceptable", "登录已过期", "单次投稿添加的分P数已达最大上限"]
+        {
+            let mut attempts = 0;
+            let started = tokio::time::Instant::now();
+            let error = BilibiliUploader::retry_pre_upload("current.mp4", || {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(anyhow::anyhow!(message)))
+            })
+            .await
+            .expect_err("non-rate-limit errors should fail immediately");
+
+            assert_eq!(attempts, 1);
+            assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_pre_upload_does_not_wait_or_retry() {
+        let mut attempts = 0;
+        let started = tokio::time::Instant::now();
+        BilibiliUploader::retry_pre_upload("current.mp4", || {
+            attempts += 1;
+            std::future::ready(Ok(()))
+        })
+        .await
+        .expect("successful pre-upload should return immediately");
+
+        assert_eq!(attempts, 1);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn line_probe_recovers_after_transient_failures() {

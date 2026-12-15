@@ -12,6 +12,7 @@ use crate::{
     state::SharedState,
     storage_guard::recording_storage_below_min_free_percent,
 };
+use shared::TaskStatus;
 
 const FFMPEG_PATH: &str = "ffmpeg";
 const RECORDER_OUTPUT_LINES: usize = 20;
@@ -26,6 +27,7 @@ pub(super) enum SegmentLoopAction {
 
 pub(super) struct SegmentRecordResult {
     pub(super) filename: String,
+    pub(super) elapsed: Duration,
     pub(super) limit_reached: bool,
     pub(super) terminal_error: Option<String>,
     pub(super) disk_full: bool,
@@ -37,6 +39,7 @@ pub(super) async fn record_segment(
     url: &str,
     state: &SharedState,
     runtime: &RecorderRuntimeConfig,
+    streamlink_quality: Option<&str>,
 ) -> SegmentRecordResult {
     let current_filename = match prepare_segment_file(state, task_id).await {
         Ok(filename) => filename,
@@ -51,6 +54,7 @@ pub(super) async fn record_segment(
             );
             return SegmentRecordResult {
                 filename: String::new(),
+                elapsed: Duration::ZERO,
                 limit_reached: false,
                 terminal_error: Some(format!("Failed to prepare recording file: {}", e)),
                 disk_full: is_disk_full_error(&e),
@@ -83,7 +87,7 @@ pub(super) async fn record_segment(
         }
         Ok(None) => RecorderCommand::Streamlink {
             input_url: url.to_string(),
-            quality: runtime.quality.clone(),
+            quality: streamlink_quality.unwrap_or(&runtime.quality).to_string(),
         },
         Err(e) => {
             tracing::warn!(
@@ -93,7 +97,7 @@ pub(super) async fn record_segment(
             );
             RecorderCommand::Streamlink {
                 input_url: url.to_string(),
-                quality: runtime.quality.clone(),
+                quality: streamlink_quality.unwrap_or(&runtime.quality).to_string(),
             }
         }
     };
@@ -107,6 +111,7 @@ pub(super) async fn record_segment(
             tracing::error!("Task {} {}", task_id, message);
             return SegmentRecordResult {
                 filename: current_filename,
+                elapsed: Duration::ZERO,
                 limit_reached: false,
                 terminal_error: Some(message),
                 disk_full: is_disk_full_error(&e),
@@ -115,7 +120,7 @@ pub(super) async fn record_segment(
         }
     };
     let recorder_output = Arc::new(Mutex::new(VecDeque::with_capacity(RECORDER_OUTPUT_LINES)));
-    spawn_recorder_output_collector(
+    let stdout_collector = spawn_recorder_output_collector(
         child.stdout.take(),
         task_id.to_string(),
         recorder_name,
@@ -123,7 +128,7 @@ pub(super) async fn record_segment(
         false,
         recorder_output.clone(),
     );
-    spawn_recorder_output_collector(
+    let stderr_collector = spawn_recorder_output_collector(
         child.stderr.take(),
         task_id.to_string(),
         recorder_name,
@@ -153,7 +158,7 @@ pub(super) async fn record_segment(
                             "{} exited unsuccessfully: status={}, input={}, quality={}, output={}, recent_output={}",
                             recorder_name,
                             s,
-                            recorder.input_url(),
+                            redact_recorder_output(recorder.input_url()),
                             recorder.quality_label(),
                             current_filename,
                             recent_output.unwrap_or_else(|| "<empty>".to_string())
@@ -167,7 +172,7 @@ pub(super) async fn record_segment(
                             "{} segment wait failed: {}, input={}, quality={}, output={}, recent_output={}",
                             recorder_name,
                             e,
-                            recorder.input_url(),
+                            redact_recorder_output(recorder.input_url()),
                             recorder.quality_label(),
                             current_filename,
                             recent_output.unwrap_or_else(|| "<empty>".to_string())
@@ -236,6 +241,24 @@ pub(super) async fn record_segment(
         }
     }
 
+    for collector in [stdout_collector, stderr_collector].into_iter().flatten() {
+        let mut collector = collector;
+        if tokio::time::timeout(Duration::from_secs(1), &mut collector).await.is_err() {
+            collector.abort();
+        }
+    }
+    let elapsed = segment_started_at.elapsed();
+    if !limit_reached && !storage_guard_triggered {
+        tracing::warn!(
+            "Task {} recorder ended before configured split: recorder={}, quality={}, elapsed={}s, file={}, recent_output={}",
+            task_id,
+            recorder_name,
+            recorder.quality_label(),
+            elapsed.as_secs(),
+            current_filename,
+            recent_recorder_output(&recorder_output).await.unwrap_or_else(|| "<empty>".to_string())
+        );
+    }
     let disk_full = recorder_error.as_deref().is_some_and(is_disk_full_message);
     if disk_full {
         tracing::error!(
@@ -257,6 +280,7 @@ pub(super) async fn record_segment(
 
     SegmentRecordResult {
         filename: current_filename,
+        elapsed,
         limit_reached,
         terminal_error,
         disk_full,
@@ -372,19 +396,18 @@ fn spawn_recorder_output_collector<R>(
     stream_name: &'static str,
     log_lines: bool,
     output: RecorderOutputBuffer,
-) where
+) -> Option<tokio::task::JoinHandle<()>>
+where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let Some(reader) = reader else {
-        return;
-    };
+    let reader = reader?;
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
-                    let trimmed = line.trim().to_string();
+                    let trimmed = redact_recorder_output(line.trim());
                     if trimmed.is_empty() {
                         continue;
                     }
@@ -418,7 +441,23 @@ fn spawn_recorder_output_collector<R>(
                 }
             }
         }
-    });
+    }))
+}
+
+fn redact_recorder_output(line: &str) -> String {
+    use std::sync::OnceLock;
+    static URL_PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    let lower = line.to_ascii_lowercase();
+    if ["cookie", "authorization", "access_token", "access_key"]
+        .iter()
+        .any(|key| lower.contains(key))
+    {
+        return "<redacted recorder output>".to_string();
+    }
+    URL_PATTERN
+        .get_or_init(|| regex::Regex::new(r#"https?://[^\s<>\"']+"#).expect("valid URL pattern"))
+        .replace_all(line, "<stream-url>")
+        .into_owned()
 }
 
 async fn recent_recorder_output(output: &RecorderOutputBuffer) -> Option<String> {
@@ -440,7 +479,9 @@ pub(super) fn update_recorded_files(
     recorded_files: &mut Vec<String>,
     consecutive_empty_segments: &mut u8,
 ) {
-    if std::path::Path::new(&current_filename).exists() {
+    if std::fs::metadata(&current_filename)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    {
         recorded_files.push(current_filename);
         *consecutive_empty_segments = 0;
     } else {
@@ -458,6 +499,7 @@ pub(super) async fn decide_next_segment_action(
     task_id: &str,
     url: &str,
     consecutive_empty_segments: u8,
+    retry_delay: Duration,
 ) -> SegmentLoopAction {
     if consecutive_empty_segments >= 3 {
         tracing::error!(
@@ -471,10 +513,23 @@ pub(super) async fn decide_next_segment_action(
     match state.checker.check_live(url).await {
         Ok(true) => {
             tracing::warn!(
-                "Task {} streamlink exited but stream is still live, restarting...",
-                task_id
+                "Task {} recorder exited but stream is still live, restarting after {}s...",
+                task_id,
+                retry_delay.as_secs()
             );
-            sleep(Duration::from_secs(5)).await;
+            let deadline = Instant::now() + retry_delay;
+            while Instant::now() < deadline {
+                if state.tasks.get(task_id).is_some_and(|task| task.status == TaskStatus::Stopped) {
+                    return SegmentLoopAction::Stop;
+                }
+                sleep(
+                    deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)),
+                )
+                .await;
+            }
+            if state.tasks.get(task_id).is_some_and(|task| task.status == TaskStatus::Stopped) {
+                return SegmentLoopAction::Stop;
+            }
             SegmentLoopAction::Continue
         }
         Ok(false) => {
@@ -495,6 +550,33 @@ pub(super) async fn decide_next_segment_action(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn recorder_output_is_drained_and_stream_urls_are_redacted() {
+        use tokio::io::AsyncWriteExt;
+        let (reader, mut writer) = tokio::io::duplex(1024);
+        let output =
+            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::new()));
+        let collector = super::spawn_recorder_output_collector(
+            Some(reader),
+            "test-task".into(),
+            "streamlink",
+            "stdout",
+            false,
+            output.clone(),
+        )
+        .unwrap();
+        writer
+            .write_all(b"Stream ended: https://cdn.example/live?sign=private\nCookie: private\n")
+            .await
+            .unwrap();
+        drop(writer);
+        collector.await.unwrap();
+        let recent = super::recent_recorder_output(&output).await.unwrap();
+        assert!(recent.contains("Stream ended: <stream-url>"));
+        assert!(!recent.contains("private"));
+        assert!(!recent.contains("cdn.example"));
+    }
+
     #[tokio::test]
     #[ignore = "requires a public Ximalaya live room, FFmpeg and a temporary BILIUP_RECORDINGS_DIR"]
     async fn ximalaya_live_recording_creates_two_audio_segments() {
@@ -534,7 +616,7 @@ mod tests {
         for _ in 0..2 {
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(90),
-                super::record_segment(&task_id, &url, &state, &runtime),
+                super::record_segment(&task_id, &url, &state, &runtime, None),
             )
             .await
             .expect("recording must reach time limit");
