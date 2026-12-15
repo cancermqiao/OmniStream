@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project follows Semantic Versioning.
 
+## [0.2.39] - 2026-12-15
+
+### Security
+- Upgrade serde_json to 1.0.157 to fix JSON RawValue validation, nesting-limit bypass, and non-UTF-8 boolean map-key error advisories detected by the release gate.
+
 ## [0.2.38] - 2026-12-15
 
 ### Fixed
